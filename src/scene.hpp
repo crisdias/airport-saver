@@ -47,6 +47,7 @@ public:
 
     void advance(float dt);
     void render();
+    void clamp_camera();
     std::string to_text() const;
 
 private:
@@ -64,6 +65,7 @@ private:
         float wave_rgb[3] = {0.28f, 0.72f, 1.00f};
 
         std::vector<uint8_t> terrain; // CellType per cell
+        std::vector<float> urban;     // continuous urban density (0..1)
         std::vector<uint8_t> occupied;
         std::vector<char> glyph;
         std::vector<float> fg_r, fg_g, fg_b;
@@ -80,12 +82,12 @@ private:
     std::vector<float> blur_b_;
 
     void rebuild_static();
-    void clamp_camera();
     void plot_static(int c, int r, char ch, float fr, float fg, float fb,
                      float er = 0.0f, float eg = 0.0f, float eb = 0.0f, bool overwrite = true);
     void stroke_static(geo::GridPt a, geo::GridPt b, char force_ch,
                        float fr, float fg, float fb,
-                       float er = 0.0f, float eg = 0.0f, float eb = 0.0f);
+                       float er = 0.0f, float eg = 0.0f, float eb = 0.0f,
+                       bool overwrite = true);
     bool place_label(int c, int r, const char *text,
                      float fr, float fg, float fb,
                      float er, float eg, float eb,

@@ -267,13 +267,28 @@ struct Display {
             if (!viewer_layout(w, h, layout.cols, layout.rows, layout.cell, layout.base)) {
                 return false;
             }
-            scene = std::make_unique<RioScene>(layout.cols, layout.rows, kind);
-            scene->show_hud = opt.hud;
-            scene->show_radar = opt.radar;
-            scene->show_labels = opt.labels;
-            scene->show_trails = opt.trails;
-            scene->rio_hour = opt.rio_hour;
-            scene->time = opt.time_offset;
+            bool had_scene = (scene != nullptr);
+            geo::Camera prev_cam = had_scene ? scene->cam : geo::Camera{};
+            geo::SceneKind prev_kind = had_scene ? scene->kind : kind;
+            bool prev_hud = had_scene ? scene->show_hud : opt.hud;
+            bool prev_radar = had_scene ? scene->show_radar : opt.radar;
+            bool prev_labels = had_scene ? scene->show_labels : opt.labels;
+            bool prev_trails = had_scene ? scene->show_trails : opt.trails;
+            float prev_hour = had_scene ? scene->rio_hour : opt.rio_hour;
+            float prev_time = had_scene ? scene->time : opt.time_offset;
+
+            scene = std::make_unique<RioScene>(layout.cols, layout.rows, prev_kind);
+            if (had_scene) {
+                scene->cam = prev_cam;
+                scene->clamp_camera();
+            }
+            scene->show_hud = prev_hud;
+            scene->show_radar = prev_radar;
+            scene->show_labels = prev_labels;
+            scene->show_trails = prev_trails;
+            scene->rio_hour = prev_hour;
+            scene->time = prev_time;
+            kind = prev_kind;
             last_w = w;
             last_h = h;
         }

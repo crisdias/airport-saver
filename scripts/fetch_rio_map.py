@@ -20,6 +20,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 OUT_HEADER = ROOT / "src" / "rio_map_data.h"
 CACHE_PATH = ROOT / "build" / "osm_cache.json"
+DETAIL_CACHE_PATH = ROOT / "build" / "osm_detail_cache.json"
 TERRAIN_CACHE_DIR = ROOT / "build" / "terrain_cache"
 ELEV_QUANT_SCALE = 5.2
 
@@ -30,11 +31,11 @@ OVERPASS_URLS = [
 
 # TMA Rio bounding box (south, west, north, east)
 TMA_S, TMA_W, TMA_N, TMA_E = -23.50, -44.10, -22.20, -42.40
-TMA_W_GRID, TMA_H_GRID = 320, 224
+TMA_W_GRID, TMA_H_GRID = 360, 252
 
 # Detailed Rio / Guanabara Bay bounding box
 RIO_S, RIO_W, RIO_N, RIO_E = -23.16, -43.62, -22.62, -42.88
-RIO_W_GRID, RIO_H_GRID = 512, 320
+RIO_W_GRID, RIO_H_GRID = 800, 500
 
 # Cell types (must match C++ enum in geo.hpp / scene.hpp)
 CELL_OCEAN = 0
@@ -122,6 +123,35 @@ def load_or_fetch_osm() -> dict:
     CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
     CACHE_PATH.write_text(json.dumps(data), encoding="utf-8")
     print(f"[info] Cached OSM response ({len(data.get('elements', []))} elements)")
+    return data
+
+
+def load_or_fetch_detail_osm() -> dict:
+    if DETAIL_CACHE_PATH.exists() and os.environ.get("REFRESH_OSM") != "1":
+        print(f"[info] Using cached detail OSM data: {DETAIL_CACHE_PATH}")
+        return json.loads(DETAIL_CACHE_PATH.read_text(encoding="utf-8"))
+
+    print("[info] Querying Overpass API for airport taxiways, aprons, terminals & major roads...")
+    query_detail = """
+    [out:json][timeout:60];
+    (
+      way["aeroway"~"^(taxiway|apron|terminal)$"](-22.835,-43.285,-22.785,-43.215);
+      way["building"="terminal"](-22.835,-43.285,-22.785,-43.215);
+      relation["aeroway"~"^(apron|terminal)$"](-22.835,-43.285,-22.785,-43.215);
+      way["aeroway"~"^(taxiway|apron|terminal)$"](-22.922,-43.175,-22.900,-43.155);
+      way["building"="terminal"](-22.922,-43.175,-22.900,-43.155);
+      relation["aeroway"~"^(apron|terminal)$"](-22.922,-43.175,-22.900,-43.155);
+      way["aeroway"~"^(taxiway|apron|terminal)$"](-22.996,-43.380,-22.980,-43.362);
+      way["highway"~"^(motorway|trunk)$"](-23.08,-43.55,-22.72,-42.98);
+      way["highway"="primary"](-23.03,-43.42,-22.78,-43.05);
+    );
+    (._;>;);
+    out body;
+    """
+    data = fetch_overpass(query_detail, timeout=75)
+    DETAIL_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    DETAIL_CACHE_PATH.write_text(json.dumps(data), encoding="utf-8")
+    print(f"[info] Cached detail OSM response ({len(data.get('elements', []))} elements)")
     return data
 
 
@@ -600,7 +630,7 @@ def classify_land_cell(lat: float, lon: float, elev_m: float) -> int:
     return CELL_LAND
 
 
-def rasterize_mask(
+def rasterize_elev(
     width: int,
     height: int,
     s: float,
@@ -610,16 +640,12 @@ def rasterize_mask(
     land_polys: list[list[tuple[float, float]]],
     lagoon_polys: list[list[tuple[float, float]]],
     terrain: TerrainSampler,
-) -> tuple[bytearray, bytearray]:
-    grid = bytearray(width * height)
+) -> bytearray:
     elev_grid = bytearray(width * height)
     for row in range(height):
-        # row 0 = north (n), row height-1 = south (s)
         lat = n - (row + 0.5) * (n - s) / height
         land_xs = point_in_poly_scanline(lat, land_polys)
         lagoon_xs = point_in_poly_scanline(lat, lagoon_polys)
-
-        # Convert intersection intervals to spans
         land_spans = [(land_xs[i], land_xs[i + 1]) for i in range(0, len(land_xs) - 1, 2)]
         lag_spans = [(lagoon_xs[i], lagoon_xs[i + 1]) for i in range(0, len(lagoon_xs) - 1, 2)]
 
@@ -635,33 +661,35 @@ def rasterize_mask(
                 gi += 1
             is_lagoon = gi < len(lag_spans) and lag_spans[gi][0] <= lon <= lag_spans[gi][1]
 
-            if is_lagoon:
-                cell = CELL_LAGOON
-                q = 0
-            elif is_land:
+            if is_land and not is_lagoon:
                 elev_m = terrain.sample_elev_m(lat, lon)
-                cell = classify_land_cell(lat, lon, elev_m)
                 q = 0 if elev_m <= 1.0 else min(255, max(1, int(round(math.sqrt(elev_m) * ELEV_QUANT_SCALE))))
-            elif in_guanabara_bay(lat, lon):
-                cell = CELL_BAY
-                q = 0
             else:
-                cell = CELL_OCEAN
                 q = 0
-            idx = row * width + col
-            grid[idx] = cell
-            elev_grid[idx] = q
-    return grid, elev_grid
+            elev_grid[row * width + col] = q
+    return elev_grid
 
 
-def sample_mask(
-    grid: bytearray, width: int, height: int, s: float, w: float, n: float, e: float, lat: float, lon: float
+def classify_vector_cell(
+    lat: float,
+    lon: float,
+    land_polys: list[list[tuple[float, float]]],
+    lagoon_polys: list[list[tuple[float, float]]],
 ) -> int:
-    col = int((lon - w) / (e - w) * width)
-    row = int((n - lat) / (n - s) * height)
-    col = max(0, min(width - 1, col))
-    row = max(0, min(height - 1, row))
-    return grid[row * width + col]
+    def inside(polys: list[list[tuple[float, float]]]) -> bool:
+        xs = point_in_poly_scanline(lat, polys)
+        for i in range(0, len(xs) - 1, 2):
+            if xs[i] <= lon <= xs[i + 1]:
+                return True
+        return False
+
+    if inside(lagoon_polys):
+        return CELL_LAGOON
+    if inside(land_polys):
+        return CELL_LAND
+    if in_guanabara_bay(lat, lon):
+        return CELL_BAY
+    return CELL_OCEAN
 
 
 def extract_bridge(ways: list[dict], nodes: dict[int, tuple[float, float]]) -> list[tuple[float, float]]:
@@ -721,14 +749,71 @@ def extract_runways(ways: list[dict], nodes: dict[int, tuple[float, float]]) -> 
     return runways
 
 
+def span_bbox(pts: list[tuple[float, float]]) -> tuple[float, float, float, float]:
+    lats = [p[0] for p in pts]
+    lons = [p[1] for p in pts]
+    return min(lats), max(lats), min(lons), max(lons)
+
+
+def poly_path_len(pts: list[tuple[float, float]]) -> float:
+    tot = 0.0
+    for i in range(len(pts) - 1):
+        tot += math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1])
+    return tot
+
+
+def write_poly_table(
+    lines: list[str],
+    pts_name: str,
+    spans_name: str,
+    count_name: str | None,
+    polys: list[tuple[list[tuple[float, float]], bool]],
+) -> None:
+    all_pts: list[tuple[float, float]] = []
+    spans: list[tuple[int, int, bool, float, float, float, float]] = []
+    for pts, closed in polys:
+        clean = pts[:-1] if (closed and len(pts) >= 4 and abs(pts[0][0] - pts[-1][0]) < 1e-6 and abs(pts[0][1] - pts[-1][1]) < 1e-6) else pts
+        if len(clean) < (3 if closed else 2):
+            continue
+        min_lat, max_lat, min_lon, max_lon = span_bbox(clean)
+        spans.append((len(all_pts), len(clean), closed, min_lat, max_lat, min_lon, max_lon))
+        all_pts.extend(clean)
+
+    a = lines.append
+    a(f"inline constexpr GeoPt {pts_name}[{max(1, len(all_pts))}] = {{")
+    if all_pts:
+        for i in range(0, len(all_pts), 6):
+            chunk = ", ".join(f"{{{lat:.5f}f,{lon:.5f}f}}" for lat, lon in all_pts[i : i + 6])
+            a(f"    {chunk},")
+    else:
+        a("    {0.0f, 0.0f},")
+    a("};")
+    a(f"inline constexpr PolySpan {spans_name}[{max(1, len(spans))}] = {{")
+    if spans:
+        for off, cnt, cl, mnla, mxla, mnlo, mxlo in spans:
+            a(
+                f"    {{{off}u, {cnt}u, {'true' if cl else 'false'}, "
+                f"{mnla:.5f}f, {mxla:.5f}f, {mnlo:.5f}f, {mxlo:.5f}f}},"
+            )
+    else:
+        a("    {0u, 0u, false, 0.0f, 0.0f, 0.0f, 0.0f},")
+    a("};")
+    if count_name is not None:
+        a(f"inline constexpr int {count_name} = {len(spans)};")
+    a("")
+
+
 def write_header(
     coast_lines: list[list[tuple[float, float]]],
+    land_fill_polys: list[list[tuple[float, float]]],
     lagoon_lines: list[list[tuple[float, float]]],
     bridge_line: list[tuple[float, float]],
     runways: list[dict],
-    rio_mask: bytearray,
+    taxiways: list[tuple[list[tuple[float, float]], bool]],
+    aprons: list[list[tuple[float, float]]],
+    terminals: list[list[tuple[float, float]]],
+    roads: list[tuple[list[tuple[float, float]], int]],
     rio_elev: bytearray,
-    tma_mask: bytearray,
     tma_elev: bytearray,
 ) -> None:
     OUT_HEADER.parent.mkdir(parents=True, exist_ok=True)
@@ -742,65 +827,58 @@ def write_header(
     a("namespace rio_map {")
     a("")
     a(f"inline constexpr double RIO_S = {RIO_S:.6f}, RIO_W = {RIO_W:.6f}, RIO_N = {RIO_N:.6f}, RIO_E = {RIO_E:.6f};")
-    a(f"inline constexpr int RIO_MASK_W = {RIO_W_GRID}, RIO_MASK_H = {RIO_H_GRID};")
+    a(f"inline constexpr int RIO_ELEV_W = {RIO_W_GRID}, RIO_ELEV_H = {RIO_H_GRID};")
     a(f"inline constexpr double TMA_S = {TMA_S:.6f}, TMA_W = {TMA_W:.6f}, TMA_N = {TMA_N:.6f}, TMA_E = {TMA_E:.6f};")
-    a(f"inline constexpr int TMA_MASK_W = {TMA_W_GRID}, TMA_MASK_H = {TMA_H_GRID};")
+    a(f"inline constexpr int TMA_ELEV_W = {TMA_W_GRID}, TMA_ELEV_H = {TMA_H_GRID};")
     a(f"inline constexpr float ELEV_QUANT_SCALE = {ELEV_QUANT_SCALE:.2f}f;")
     a("")
     a("struct GeoPt { float lat; float lon; };")
-    a("struct PolySpan { uint32_t offset; uint32_t count; bool closed; };")
+    a("struct PolySpan { uint32_t offset; uint32_t count; bool closed; float min_lat, max_lat, min_lon, max_lon; };")
+    a("struct RoadSpan { uint32_t offset; uint32_t count; uint8_t tier; float min_lat, max_lat, min_lon, max_lon; };")
     a("struct RunwayDef { const char* airport; const char* name; float lat1, lon1, lat2, lon2; bool primary; };")
     a("struct LandmarkDef { const char* label; const char* sublabel; float lat; float lon; uint8_t kind; int min_zoom; };")
     a("")
 
-    # Coastlines & islands
-    coast_pts: list[tuple[float, float]] = []
-    coast_spans: list[tuple[int, int, bool]] = []
+    coast_entries: list[tuple[list[tuple[float, float]], bool]] = []
     for line in coast_lines:
         closed = len(line) >= 3 and (abs(line[0][0] - line[-1][0]) < 1e-6 and abs(line[0][1] - line[-1][1]) < 1e-6)
-        pts = line[:-1] if closed else line
+        coast_entries.append((line, closed))
+    write_poly_table(lines, "COAST_PTS", "COAST_SPANS", None, coast_entries)
+
+    land_fill_entries = [(poly, True) for poly in land_fill_polys]
+    write_poly_table(lines, "LAND_FILL_PTS", "LAND_FILL_SPANS", "LAND_FILL_COUNT", land_fill_entries)
+
+    lagoon_entries = [(line, True) for line in lagoon_lines]
+    write_poly_table(lines, "LAGOON_PTS", "LAGOON_SPANS", "LAGOON_COUNT", lagoon_entries)
+
+    write_poly_table(lines, "TAXIWAY_PTS", "TAXIWAY_SPANS", "TAXIWAY_COUNT", taxiways)
+    write_poly_table(lines, "APRON_PTS", "APRON_SPANS", "APRON_COUNT", [(p, True) for p in aprons])
+    write_poly_table(lines, "TERMINAL_PTS", "TERMINAL_SPANS", "TERMINAL_COUNT", [(p, True) for p in terminals])
+
+    road_pts: list[tuple[float, float]] = []
+    road_spans: list[tuple[int, int, int, float, float, float, float]] = []
+    for pts, tier in roads:
         if len(pts) < 2:
             continue
-        coast_spans.append((len(coast_pts), len(pts), closed))
-        coast_pts.extend(pts)
-
-    a(f"inline constexpr GeoPt COAST_PTS[{len(coast_pts)}] = {{")
-    for i in range(0, len(coast_pts), 6):
-        chunk = ", ".join(f"{{{lat:.5f}f,{lon:.5f}f}}" for lat, lon in coast_pts[i : i + 6])
-        a(f"    {chunk},")
-    a("};")
-    a(f"inline constexpr PolySpan COAST_SPANS[{len(coast_spans)}] = {{")
-    for off, cnt, cl in coast_spans:
-        a(f"    {{{off}u, {cnt}u, {'true' if cl else 'false'}}},")
-    a("};")
-    a("")
-
-    # Lagoons
-    lag_pts: list[tuple[float, float]] = []
-    lag_spans: list[tuple[int, int, bool]] = []
-    for line in lagoon_lines:
-        pts = line[:-1] if len(line) >= 3 and line[0] == line[-1] else line
-        if len(pts) < 3:
-            continue
-        lag_spans.append((len(lag_pts), len(pts), True))
-        lag_pts.extend(pts)
-
-    a(f"inline constexpr GeoPt LAGOON_PTS[{max(1, len(lag_pts))}] = {{")
-    if lag_pts:
-        for i in range(0, len(lag_pts), 6):
-            chunk = ", ".join(f"{{{lat:.5f}f,{lon:.5f}f}}" for lat, lon in lag_pts[i : i + 6])
+        mnla, mxla, mnlo, mxlo = span_bbox(pts)
+        road_spans.append((len(road_pts), len(pts), tier, mnla, mxla, mnlo, mxlo))
+        road_pts.extend(pts)
+    a(f"inline constexpr GeoPt ROAD_PTS[{max(1, len(road_pts))}] = {{")
+    if road_pts:
+        for i in range(0, len(road_pts), 6):
+            chunk = ", ".join(f"{{{lat:.5f}f,{lon:.5f}f}}" for lat, lon in road_pts[i : i + 6])
             a(f"    {chunk},")
     else:
         a("    {0.0f, 0.0f},")
     a("};")
-    a(f"inline constexpr PolySpan LAGOON_SPANS[{max(1, len(lag_spans))}] = {{")
-    if lag_spans:
-        for off, cnt, cl in lag_spans:
-            a(f"    {{{off}u, {cnt}u, {'true' if cl else 'false'}}},")
+    a(f"inline constexpr RoadSpan ROAD_SPANS[{max(1, len(road_spans))}] = {{")
+    if road_spans:
+        for off, cnt, tier, mnla, mxla, mnlo, mxlo in road_spans:
+            a(f"    {{{off}u, {cnt}u, {tier}u, {mnla:.5f}f, {mxla:.5f}f, {mnlo:.5f}f, {mxlo:.5f}f}},")
     else:
-        a("    {0u, 0u, false},")
+        a("    {0u, 0u, 0u, 0.0f, 0.0f, 0.0f, 0.0f},")
     a("};")
-    a(f"inline constexpr int LAGOON_COUNT = {len(lag_spans)};")
+    a(f"inline constexpr int ROAD_COUNT = {len(road_spans)};")
     a("")
 
     # Bridge
@@ -840,17 +918,7 @@ def write_header(
     a("};")
     a("")
 
-    # Masks
-    a(f"inline constexpr uint8_t RIO_MASK[{len(rio_mask)}] = {{")
-    for i in range(0, len(rio_mask), 48):
-        a("    " + ",".join(str(b) for b in rio_mask[i : i + 48]) + ",")
-    a("};")
-    a("")
-    a(f"inline constexpr uint8_t TMA_MASK[{len(tma_mask)}] = {{")
-    for i in range(0, len(tma_mask), 48):
-        a("    " + ",".join(str(b) for b in tma_mask[i : i + 48]) + ",")
-    a("};")
-    a("")
+    # SRTM Elevation grids
     a(f"inline constexpr uint8_t RIO_ELEV[{len(rio_elev)}] = {{")
     for i in range(0, len(rio_elev), 48):
         a("    " + ",".join(str(b) for b in rio_elev[i : i + 48]) + ",")
@@ -867,8 +935,93 @@ def write_header(
     print(f"[info] Wrote {OUT_HEADER} ({OUT_HEADER.stat().st_size / 1024:.1f} KiB)")
 
 
+def extract_detail_layers(detail_osm: dict) -> tuple[
+    list[tuple[list[tuple[float, float]], bool]],
+    list[list[tuple[float, float]]],
+    list[list[tuple[float, float]]],
+    list[tuple[list[tuple[float, float]], int]],
+]:
+    nodes: dict[int, tuple[float, float]] = {}
+    ways: list[dict] = []
+    relations: list[dict] = []
+    for el in detail_osm.get("elements", []):
+        t = el.get("type")
+        if t == "node":
+            nodes[el["id"]] = (el["lat"], el["lon"])
+        elif t == "way":
+            ways.append(el)
+        elif t == "relation":
+            relations.append(el)
+    ways_by_id = {w["id"]: w for w in ways}
+
+    taxiways: list[tuple[list[tuple[float, float]], bool]] = []
+    aprons: list[list[tuple[float, float]]] = []
+    terminals: list[list[tuple[float, float]]] = []
+    roads: list[tuple[list[tuple[float, float]], int]] = []
+
+    for w in ways:
+        tags = w.get("tags", {})
+        nds = w.get("nodes", [])
+        pts = [nodes[nid] for nid in nds if nid in nodes]
+        if len(pts) < 2:
+            continue
+        aero = tags.get("aeroway", "")
+        bldg = tags.get("building", "")
+        hw = tags.get("highway", "")
+
+        if aero == "taxiway":
+            closed = nds[0] == nds[-1] and len(pts) >= 4
+            simp = douglas_peucker(pts, 0.00006)
+            if len(simp) >= 2:
+                taxiways.append((simp, closed))
+        elif aero == "apron" and nds[0] == nds[-1] and len(pts) >= 4:
+            simp = douglas_peucker(pts, 0.00006)
+            if len(simp) >= 4 and abs(polygon_signed_area(simp[:-1])) >= 5e-9:
+                aprons.append(simp[:-1])
+        elif (aero == "terminal" or bldg == "terminal") and nds[0] == nds[-1] and len(pts) >= 4:
+            simp = douglas_peucker(pts, 0.00005)
+            if len(simp) >= 4 and abs(polygon_signed_area(simp[:-1])) >= 2e-9:
+                terminals.append(simp[:-1])
+        elif hw in ("motorway", "trunk", "primary"):
+            tier = 0 if hw in ("motorway", "trunk") else 1
+            eps = 0.00018 if tier == 0 else 0.00014
+            simp = douglas_peucker(pts, eps)
+            if len(simp) >= 2 and poly_path_len(simp) >= 0.0012:
+                roads.append((simp, tier))
+
+    for rel in relations:
+        tags = rel.get("tags", {})
+        aero = tags.get("aeroway", "")
+        bldg = tags.get("building", "")
+        if aero not in ("apron", "terminal") and bldg != "terminal":
+            continue
+        outer_ways = [
+            ways_by_id[m["ref"]]["nodes"]
+            for m in rel.get("members", [])
+            if m.get("type") == "way" and m.get("role") in ("outer", "") and m["ref"] in ways_by_id
+        ]
+        for ch in stitch_ways(outer_ways):
+            if ch[0] == ch[-1] and len(ch) >= 4:
+                pts = [nodes[nid] for nid in ch if nid in nodes]
+                eps = 0.00006 if aero == "apron" else 0.00005
+                simp = douglas_peucker(pts, eps)
+                if len(simp) >= 4:
+                    poly = simp[:-1]
+                    if aero == "apron" and abs(polygon_signed_area(poly)) >= 5e-9:
+                        aprons.append(poly)
+                    elif abs(polygon_signed_area(poly)) >= 2e-9:
+                        terminals.append(poly)
+
+    print(
+        f"[info] Detail layers: taxiways={len(taxiways)}, aprons={len(aprons)}, "
+        f"terminals={len(terminals)}, roads={len(roads)}"
+    )
+    return taxiways, aprons, terminals, roads
+
+
 def main() -> int:
     osm = load_or_fetch_osm()
+    detail_osm = load_or_fetch_detail_osm()
     nodes: dict[int, tuple[float, float]] = {}
     ways: list[dict] = []
     relations: list[dict] = []
@@ -896,22 +1049,39 @@ def main() -> int:
             continue
         if ch[0] == ch[-1] and len(pts) >= 4:
             area = polygon_signed_area(pts[:-1])
-            # Filter tiny rocks (< ~1.5e-6 deg^2 ~ 150m x 150m)
-            if abs(area) >= 1.2e-6:
+            # Lower threshold (3.5e-7 deg^2) preserves Ilha Fiscal, Villegagnon, Cobras, Laje, Cagarras islets
+            if abs(area) >= 3.5e-7:
                 island_polys.append(pts[:-1] if area > 0 else list(reversed(pts[:-1])))
         else:
             open_chains.append(pts)
 
     print(f"[info] Islands kept: {len(island_polys)}, open coastline chains: {len(open_chains)}")
-    for idx, ch in enumerate(open_chains):
-        print(f"       open[{idx}]: {len(ch)} pts, start={ch[0]}, end={ch[-1]}")
 
-    # Close continental coastline on padded TMA box so edges outside TMA are cleanly closed
-    mainland_polys = split_and_close_coastlines(
-        open_chains, TMA_S - 0.15, TMA_W - 0.15, TMA_N + 0.15, TMA_E + 0.15
+    # Simplify coastlines cleanly before closing mainland fill polygons so fill & coastline strokes match identically
+    open_simp = []
+    for ch in open_chains:
+        simp = douglas_peucker(ch, 0.00012)
+        if len(simp) >= 2:
+            open_simp.append(simp)
+
+    mainland_fill_polys = split_and_close_coastlines(
+        open_simp, TMA_S - 0.15, TMA_W - 0.15, TMA_N + 0.15, TMA_E + 0.15
     )
-    print(f"[info] Mainland closed polygons: {len(mainland_polys)}")
-    all_land_polys = mainland_polys + island_polys
+    print(f"[info] Mainland closed fill polygons: {len(mainland_fill_polys)}")
+
+    def in_rio_box(pt: tuple[float, float]) -> bool:
+        return (RIO_S - 0.05) <= pt[0] <= (RIO_N + 0.05) and (RIO_W - 0.05) <= pt[1] <= (RIO_E + 0.05)
+
+    coast_draw: list[list[tuple[float, float]]] = list(open_simp)
+    island_draw_polys: list[list[tuple[float, float]]] = []
+    for isl in island_polys:
+        eps = 0.00009 if any(in_rio_box(p) for p in isl) else 0.00032
+        simp = douglas_peucker(isl + [isl[0]], eps)
+        if len(simp) >= 4 and abs(polygon_signed_area(simp[:-1])) > 0.0:
+            coast_draw.append(simp)
+            island_draw_polys.append(simp[:-1])
+
+    all_land_polys = mainland_fill_polys + island_draw_polys
 
     # 2. Lagoons (from Nominatim GeoJSON polygons or fallback OSM ways)
     lagoon_polys: list[list[tuple[float, float]]] = []
@@ -932,7 +1102,6 @@ def main() -> int:
         if len(pts) < 4:
             continue
         area = abs(polygon_signed_area(pts))
-        # Filter small ponds; Rodrigo de Freitas is ~2.2e-4 deg^2, Tijuca/Marapendi larger
         if area >= 2.0e-5:
             lagoon_polys.append(pts)
 
@@ -948,20 +1117,28 @@ def main() -> int:
                 if len(pts) >= 4 and abs(polygon_signed_area(pts)) >= 2.0e-5:
                     lagoon_polys.append(pts)
 
-    print(f"[info] Lagoons kept: {len(lagoon_polys)}")
+    lagoon_draw: list[list[tuple[float, float]]] = []
+    lagoon_fill_polys: list[list[tuple[float, float]]] = []
+    for lag in lagoon_polys:
+        simp = douglas_peucker(lag + [lag[0]], 0.00015)
+        if len(simp) >= 4 and abs(polygon_signed_area(simp[:-1])) > 0.0:
+            lagoon_draw.append(simp)
+            lagoon_fill_polys.append(simp[:-1])
 
-    # 3. Rasterize terrain masks + real SRTM elevation (AWS Terrarium tiles)
-    print("[info] Rasterizing RIO (512x320) and TMA (320x224) masks + real elevation...")
-    terrain_rio = TerrainSampler(zoom=10)
+    print(f"[info] Lagoons kept: {len(lagoon_fill_polys)}")
+
+    # 3. Rasterize real SRTM elevation grids (z=11 RIO 800x500, z=9 TMA 360x252)
+    print("[info] Rasterizing RIO (800x500, z=11) and TMA (360x252, z=9) elevation grids...")
+    terrain_rio = TerrainSampler(zoom=11)
     terrain_tma = TerrainSampler(zoom=9)
-    rio_mask, rio_elev = rasterize_mask(
-        RIO_W_GRID, RIO_H_GRID, RIO_S, RIO_W, RIO_N, RIO_E, all_land_polys, lagoon_polys, terrain_rio
+    rio_elev = rasterize_elev(
+        RIO_W_GRID, RIO_H_GRID, RIO_S, RIO_W, RIO_N, RIO_E, all_land_polys, lagoon_fill_polys, terrain_rio
     )
-    tma_mask, tma_elev = rasterize_mask(
-        TMA_W_GRID, TMA_H_GRID, TMA_S, TMA_W, TMA_N, TMA_E, all_land_polys, lagoon_polys, terrain_tma
+    tma_elev = rasterize_elev(
+        TMA_W_GRID, TMA_H_GRID, TMA_S, TMA_W, TMA_N, TMA_E, all_land_polys, lagoon_fill_polys, terrain_tma
     )
 
-    # 4. Sanity assertions on detailed RIO mask and real elevations
+    # 4. Exact vector land/water checks & elevation assertions
     def decode_elev(q: int) -> float:
         return 0.0 if q == 0 else (q / ELEV_QUANT_SCALE) ** 2
 
@@ -977,7 +1154,7 @@ def main() -> int:
     ]
     failed = False
     for name, lat, lon, pred, expected in checks:
-        got = sample_mask(rio_mask, RIO_W_GRID, RIO_H_GRID, RIO_S, RIO_W, RIO_N, RIO_E, lat, lon)
+        got = classify_vector_cell(lat, lon, all_land_polys, lagoon_fill_polys)
         ok = pred(got)
         status = "OK" if ok else "FAIL"
         print(f"  [check] {name:26s} ({lat:.4f}, {lon:.4f}) -> {got} (expected {expected}) [{status}]")
@@ -993,7 +1170,6 @@ def main() -> int:
         ("Baia (elev 0)", rio_elev, RIO_W_GRID, RIO_H_GRID, RIO_S, RIO_W, RIO_N, RIO_E, -22.8450, -43.1650, lambda e: e == 0.0, "==0m"),
     ]
     for name, grid, gw, gh, gs, gwest, gn, ge, lat, lon, pred, expected in elev_checks:
-        # Check max in 3x3 neighborhood for sharp peaks (except water == 0)
         col = max(0, min(gw - 1, int((lon - gwest) / (ge - gwest) * gw)))
         row = max(0, min(gh - 1, int((gn - lat) / (gn - gs) * gh)))
         if expected == "==0m":
@@ -1014,29 +1190,23 @@ def main() -> int:
         print("[error] Land/water or elevation sanity checks failed!", file=sys.stderr)
         return 1
 
-    # 5. Simplify polylines for drawing coastlines & lagoons
-    # Fine tolerance (0.00038 deg ~ 40m) preserves beaches, coves, and islands at high cell density
-    coast_draw: list[list[tuple[float, float]]] = []
-    for ch in open_chains:
-        simp = douglas_peucker(ch, 0.00038)
-        if len(simp) >= 2:
-            coast_draw.append(simp)
-    for isl in island_polys:
-        closed_isl = isl + [isl[0]]
-        simp = douglas_peucker(closed_isl, 0.00035)
-        if len(simp) >= 4:
-            coast_draw.append(simp)
-
-    lagoon_draw: list[list[tuple[float, float]]] = []
-    for lag in lagoon_polys:
-        simp = douglas_peucker(lag + [lag[0]], 0.00035)
-        if len(simp) >= 4:
-            lagoon_draw.append(simp)
-
+    taxiways, aprons, terminals, roads = extract_detail_layers(detail_osm)
     bridge_line = extract_bridge(ways, nodes)
     runways = extract_runways(ways, nodes)
 
-    write_header(coast_draw, lagoon_draw, bridge_line, runways, rio_mask, rio_elev, tma_mask, tma_elev)
+    write_header(
+        coast_draw,
+        mainland_fill_polys,
+        lagoon_draw,
+        bridge_line,
+        runways,
+        taxiways,
+        aprons,
+        terminals,
+        roads,
+        rio_elev,
+        tma_elev,
+    )
     return 0
 
 

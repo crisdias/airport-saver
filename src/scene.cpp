@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <iterator>
 
 namespace {
 
@@ -326,29 +327,96 @@ float sample_elev_m(double lat, double lon) {
     };
 
     if (lat >= RIO_S && lat <= RIO_N && lon >= RIO_W && lon <= RIO_E) {
-        return bilerp(RIO_ELEV, RIO_MASK_W, RIO_MASK_H, RIO_S, RIO_W, RIO_N, RIO_E, lat, lon);
+        return bilerp(RIO_ELEV, RIO_ELEV_W, RIO_ELEV_H, RIO_S, RIO_W, RIO_N, RIO_E, lat, lon);
     }
     double clat = std::clamp(lat, TMA_S, TMA_N);
     double clon = std::clamp(lon, TMA_W, TMA_E);
-    return bilerp(TMA_ELEV, TMA_MASK_W, TMA_MASK_H, TMA_S, TMA_W, TMA_N, TMA_E, clat, clon);
+    return bilerp(TMA_ELEV, TMA_ELEV_W, TMA_ELEV_H, TMA_S, TMA_W, TMA_N, TMA_E, clat, clon);
 }
 
-uint8_t sample_mask(double lat, double lon) {
-    using namespace rio_map;
-    if (lat >= RIO_S && lat <= RIO_N && lon >= RIO_W && lon <= RIO_E) {
-        int col = static_cast<int>((lon - RIO_W) / (RIO_E - RIO_W) * RIO_MASK_W);
-        int row = static_cast<int>((RIO_N - lat) / (RIO_N - RIO_S) * RIO_MASK_H);
-        col = std::clamp(col, 0, RIO_MASK_W - 1);
-        row = std::clamp(row, 0, RIO_MASK_H - 1);
-        return RIO_MASK[row * RIO_MASK_W + col];
+bool in_guanabara_bay(double lat, double lon) {
+    if (lon < -43.32 || lon > -42.98 || lat < -22.96 || lat > -22.65) return false;
+    double t = (lon - (-43.1555)) / ((-43.1335) - (-43.1555));
+    double mouth_lat = -22.9425 + t * (-22.9388 - (-22.9425));
+    if (lon < -43.1555) return lat > -22.9425;
+    if (lon > -43.1335) return lat > -22.9388;
+    return lat > mouth_lat;
+}
+
+float urban_score(double lat, double lon) {
+    struct Blob {
+        double clat, clon, rlat, rlon;
+        float w;
+    };
+    static constexpr Blob urban[] = {
+        {-22.905, -43.185, 0.024, 0.032, 1.00f},
+        {-22.968, -43.185, 0.016, 0.026, 0.95f},
+        {-22.984, -43.212, 0.011, 0.024, 0.95f},
+        {-22.915, -43.245, 0.030, 0.042, 0.90f},
+        {-22.855, -43.275, 0.038, 0.065, 0.85f},
+        {-22.808, -43.210, 0.018, 0.030, 0.85f},
+        {-23.001, -43.365, 0.015, 0.055, 0.90f},
+        {-23.018, -43.465, 0.012, 0.035, 0.80f},
+        {-22.896, -43.108, 0.024, 0.030, 0.95f},
+        {-22.830, -43.050, 0.028, 0.040, 0.80f},
+    };
+    float best = 0.0f;
+    for (const auto &b : urban) {
+        double dy = (lat - b.clat) / b.rlat;
+        double dx = (lon - b.clon) / b.rlon;
+        double d2 = dy * dy + dx * dx;
+        if (d2 < 9.0) {
+            float v = b.w * static_cast<float>(std::exp(-d2));
+            if (v > best) best = v;
+        }
     }
-    double clat = std::clamp(lat, TMA_S, TMA_N);
-    double clon = std::clamp(lon, TMA_W, TMA_E);
-    int col = static_cast<int>((clon - TMA_W) / (TMA_E - TMA_W) * TMA_MASK_W);
-    int row = static_cast<int>((TMA_N - clat) / (TMA_N - TMA_S) * TMA_MASK_H);
-    col = std::clamp(col, 0, TMA_MASK_W - 1);
-    row = std::clamp(row, 0, TMA_MASK_H - 1);
-    return TMA_MASK[row * TMA_MASK_W + col];
+    return best;
+}
+
+void scanline_intersections(double lat, const rio_map::GeoPt *pts,
+                            const rio_map::PolySpan *spans, size_t count,
+                            bool closed_only, std::vector<double> &xs) {
+    for (size_t si = 0; si < count; si++) {
+        const auto &sp = spans[si];
+        if (closed_only && !sp.closed) continue;
+        if (sp.count < 3) continue;
+        if (lat < static_cast<double>(sp.min_lat) || lat > static_cast<double>(sp.max_lat)) continue;
+        uint32_t off = sp.offset;
+        uint32_t cnt = sp.count;
+        for (uint32_t k = 0; k < cnt; k++) {
+            uint32_t k2 = (k + 1 == cnt) ? 0u : (k + 1);
+            double y1 = pts[off + k].lat;
+            double x1 = pts[off + k].lon;
+            double y2 = pts[off + k2].lat;
+            double x2 = pts[off + k2].lon;
+            if ((y1 <= lat && lat < y2) || (y2 <= lat && lat < y1)) {
+                xs.push_back(x1 + (lat - y1) * (x2 - x1) / (y2 - y1));
+            }
+        }
+    }
+}
+
+void scanline_one_poly(double lat, const rio_map::GeoPt *pts, uint32_t off, uint32_t cnt,
+                       std::vector<double> &xs) {
+    xs.clear();
+    if (cnt < 3) return;
+    for (uint32_t k = 0; k < cnt; k++) {
+        uint32_t k2 = (k + 1 == cnt) ? 0u : (k + 1);
+        double y1 = pts[off + k].lat;
+        double x1 = pts[off + k].lon;
+        double y2 = pts[off + k2].lat;
+        double x2 = pts[off + k2].lon;
+        if ((y1 <= lat && lat < y2) || (y2 <= lat && lat < y1)) {
+            xs.push_back(x1 + (lat - y1) * (x2 - x1) / (y2 - y1));
+        }
+    }
+    std::sort(xs.begin(), xs.end());
+}
+
+inline bool bbox_intersects(float min_lat, float max_lat, float min_lon, float max_lon,
+                            double vp_s, double vp_n, double vp_w, double vp_e) {
+    return static_cast<double>(max_lat) >= vp_s && static_cast<double>(min_lat) <= vp_n &&
+           static_cast<double>(max_lon) >= vp_w && static_cast<double>(min_lon) <= vp_e;
 }
 
 } // namespace
@@ -369,7 +437,7 @@ void RioScene::clamp_camera() {
     double aspect = static_cast<double>(cols) / (2.0 * std::max(rows, 1));
     double max_span_lon = (rio_map::TMA_E - rio_map::TMA_W - 0.04) * cos_lat / aspect;
     double max_span = std::min(0.86, max_span_lon);
-    cam.span_lat = std::clamp(cam.span_lat, 0.025, std::max(0.10, max_span));
+    cam.span_lat = std::clamp(cam.span_lat, 0.015, std::max(0.10, max_span));
 
     double half_lat = 0.5 * cam.span_lat;
     double half_lon = 0.5 * cam.span_lat * aspect / cos_lat;
@@ -395,7 +463,7 @@ void RioScene::reset_camera() {
 }
 
 void RioScene::zoom(double factor) {
-    cam.span_lat = std::clamp(cam.span_lat * factor, 0.025, 0.86);
+    cam.span_lat = std::clamp(cam.span_lat * factor, 0.015, 0.86);
     clamp_camera();
 }
 
@@ -458,7 +526,7 @@ void RioScene::plot_static(int c, int r, char ch, float fr, float fg, float fb,
 
 void RioScene::stroke_static(geo::GridPt a, geo::GridPt b, char force_ch,
                              float fr, float fg, float fb,
-                             float er, float eg, float eb) {
+                             float er, float eg, float eb, bool overwrite) {
     float dx = b.col - a.col;
     float dy = b.row - a.row;
     if (!std::isfinite(dx) || !std::isfinite(dy)) return;
@@ -475,7 +543,7 @@ void RioScene::stroke_static(geo::GridPt a, geo::GridPt b, char force_ch,
         float t = static_cast<float>(k) / static_cast<float>(n);
         int c = static_cast<int>(std::floor(a.col + dx * t));
         int r = static_cast<int>(std::floor(a.row + dy * t));
-        plot_static(c, r, g, fr, fg, fb, er, eg, eb, true);
+        plot_static(c, r, g, fr, fg, fb, er, eg, eb, overwrite);
     }
 }
 
@@ -559,6 +627,7 @@ void RioScene::rebuild_static() {
     hud_tint[2] = pal.hud_tint.b;
 
     cache_.terrain.assign(n, CELL_OCEAN);
+    cache_.urban.assign(n, 0.0f);
     cache_.glyph.assign(n, 0);
     cache_.fg_r.assign(n, 0.0f);
     cache_.fg_g.assign(n, 0.0f);
@@ -573,22 +642,76 @@ void RioScene::rebuild_static() {
 
     std::vector<uint8_t> occupied(n, 0);
 
-    // 1. Pre-sample terrain mask & real SRTM elevation for 3D hillshade + contours
+    double cos_lat = std::cos(cam.center_lat * kPi / 180.0);
+    double aspect = static_cast<double>(cols) / (2.0 * std::max(rows, 1));
+    double span_lon = cam.span_lat * aspect / cos_lat;
+    double vp_s = cam.center_lat - 0.56 * cam.span_lat;
+    double vp_n = cam.center_lat + 0.56 * cam.span_lat;
+    double vp_w = cam.center_lon - 0.56 * span_lon;
+    double vp_e = cam.center_lon + 0.56 * span_lon;
+
+    // 1. Exact per-row vector scanline rasterization + SRTM elevation sampling
     std::vector<float> elev(n, 0.0f);
+    std::vector<double> land_xs;
+    std::vector<double> lag_xs;
+    land_xs.reserve(64);
+    lag_xs.reserve(16);
+
     for (int r = 0; r < rows; r++) {
+        double row_lat = geo::grid_to_latlon(0.5, r + 0.5, cam, cols, rows).lat;
+        land_xs.clear();
+        lag_xs.clear();
+        scanline_intersections(row_lat, rio_map::LAND_FILL_PTS, rio_map::LAND_FILL_SPANS,
+                               rio_map::LAND_FILL_COUNT, true, land_xs);
+        scanline_intersections(row_lat, rio_map::COAST_PTS, rio_map::COAST_SPANS,
+                               std::size(rio_map::COAST_SPANS), true, land_xs);
+        std::sort(land_xs.begin(), land_xs.end());
+
+        scanline_intersections(row_lat, rio_map::LAGOON_PTS, rio_map::LAGOON_SPANS,
+                               rio_map::LAGOON_COUNT, true, lag_xs);
+        std::sort(lag_xs.begin(), lag_xs.end());
+
+        size_t li = 0, gi = 0;
         for (int c = 0; c < cols; c++) {
             size_t i = static_cast<size_t>(r) * static_cast<size_t>(cols) + static_cast<size_t>(c);
-            auto ll = geo::grid_to_latlon(c + 0.5, r + 0.5, cam, cols, rows);
-            uint8_t t = sample_mask(ll.lat, ll.lon);
-            cache_.terrain[i] = t;
-            elev[i] = (t >= CELL_LAND) ? sample_elev_m(ll.lat, ll.lon) : 0.0f;
+            double col_lon = geo::grid_to_latlon(c + 0.5, r + 0.5, cam, cols, rows).lon;
+
+            while (li + 1 < land_xs.size() && land_xs[li + 1] < col_lon) li += 2;
+            bool is_land = (li + 1 < land_xs.size() && land_xs[li] <= col_lon && col_lon <= land_xs[li + 1]);
+
+            while (gi + 1 < lag_xs.size() && lag_xs[gi + 1] < col_lon) gi += 2;
+            bool is_lagoon = (gi + 1 < lag_xs.size() && lag_xs[gi] <= col_lon && col_lon <= lag_xs[gi + 1]);
+
+            if (is_lagoon) {
+                cache_.terrain[i] = CELL_LAGOON;
+                elev[i] = 0.0f;
+            } else if (is_land) {
+                float e = sample_elev_m(row_lat, col_lon);
+                elev[i] = e;
+                if (e >= 110.0f) {
+                    cache_.terrain[i] = CELL_MOUNTAIN;
+                } else {
+                    float us = urban_score(row_lat, col_lon);
+                    cache_.urban[i] = us;
+                    cache_.terrain[i] = (us > 0.36f) ? CELL_URBAN : CELL_LAND;
+                }
+            } else if (in_guanabara_bay(row_lat, col_lon)) {
+                cache_.terrain[i] = CELL_BAY;
+                elev[i] = 0.0f;
+            } else {
+                cache_.terrain[i] = CELL_OCEAN;
+                elev[i] = 0.0f;
+            }
         }
     }
 
     float cell_m_y = static_cast<float>((cam.span_lat / std::max(rows, 1)) * 111195.0);
     float cell_m_x = cell_m_y * 0.5f;
     const float nlx = sun.lx, nly = sun.ly, nlz = sun.lz;
-    const float cstep = (cam.span_lat < 0.14) ? 100.0f : 200.0f;
+    float cstep = 200.0f;
+    if (cam.span_lat < 0.09) cstep = 25.0f;
+    else if (cam.span_lat < 0.18) cstep = 50.0f;
+    else if (cam.span_lat < 0.42) cstep = 100.0f;
     const float exag = (cam.span_lat > 0.50) ? 2.6f : 3.2f;
 
     for (int r = 0; r < rows; r++) {
@@ -628,9 +751,8 @@ void RioScene::rebuild_static() {
                 float shade = std::clamp(nx * nlx + ny * nly + nz * nlz, 0.05f, 1.0f);
                 float h_norm = std::clamp(e / 1100.0f, 0.0f, 1.0f);
 
-                float base_r = (t == CELL_URBAN) ? pal.urban_bg.r : pal.land_bg.r;
-                float base_g = (t == CELL_URBAN) ? pal.urban_bg.g : pal.land_bg.g;
-                float base_b = (t == CELL_URBAN) ? pal.urban_bg.b : pal.land_bg.b;
+                float u_mix = smoothstep(0.22f, 0.65f, cache_.urban[i]);
+                Rgb base_col = lerp_rgb(pal.land_bg, pal.urban_bg, u_mix);
 
                 if (e >= 35.0f) {
                     float h_blend = std::clamp((e - 35.0f) / 140.0f, 0.0f, 1.0f);
@@ -645,13 +767,13 @@ void RioScene::rebuild_static() {
                     rel_g *= shadow_k;
                     rel_b *= shadow_k;
 
-                    cache_.bg_r[i] = base_r * (1.0f - h_blend) + rel_r * h_blend;
-                    cache_.bg_g[i] = base_g * (1.0f - h_blend) + rel_g * h_blend;
-                    cache_.bg_b[i] = base_b * (1.0f - h_blend) + rel_b * h_blend;
+                    cache_.bg_r[i] = base_col.r * (1.0f - h_blend) + rel_r * h_blend;
+                    cache_.bg_g[i] = base_col.g * (1.0f - h_blend) + rel_g * h_blend;
+                    cache_.bg_b[i] = base_col.b * (1.0f - h_blend) + rel_b * h_blend;
                 } else {
-                    cache_.bg_r[i] = base_r;
-                    cache_.bg_g[i] = base_g;
-                    cache_.bg_b[i] = base_b;
+                    cache_.bg_r[i] = base_col.r;
+                    cache_.bg_g[i] = base_col.g;
+                    cache_.bg_b[i] = base_col.b;
                 }
 
                 float min_nb = std::min({el, er_v, eu, ed});
@@ -708,13 +830,15 @@ void RioScene::rebuild_static() {
                         cache_.fg_g[i] = pal.relief_mid_fg.g * 0.85f;
                         cache_.fg_b[i] = pal.relief_mid_fg.b * 0.85f;
                     }
-                } else if (t == CELL_URBAN) {
-                    if (h < 0.24f) {
-                        char uc = (h < 0.09f) ? '.' : ((h < 0.18f) ? ':' : ';');
+                } else if (u_mix > 0.18f) {
+                    float udens = 0.10f + 0.14f * u_mix;
+                    if (h < udens) {
+                        char uc = (h < 0.08f) ? '.' : ((h < 0.16f) ? ':' : ';');
+                        Rgb ufg = lerp_rgb(pal.land_fg, pal.urban_fg, u_mix);
                         cache_.glyph[i] = uc;
-                        cache_.fg_r[i] = pal.urban_fg.r;
-                        cache_.fg_g[i] = pal.urban_fg.g;
-                        cache_.fg_b[i] = pal.urban_fg.b;
+                        cache_.fg_r[i] = ufg.r;
+                        cache_.fg_g[i] = ufg.g;
+                        cache_.fg_b[i] = ufg.b;
                     }
                 } else {
                     if (h < 0.11f) {
@@ -728,45 +852,46 @@ void RioScene::rebuild_static() {
         }
     }
 
-    // 2. Range rings around Bay center (or active airport in GIG/SDU zooms)
+    // 2. Zoom-adaptive range rings around Bay or active zoomed airport
     double ring_lat = -22.860;
     double ring_lon = -43.207;
     double rings_nm[3] = {5.0, 10.0, 0.0};
-    if (kind == geo::SceneKind::GIG) {
+    double d_gig = std::hypot(cam.center_lat - (-22.8099), cam.center_lon - (-43.2506));
+    double d_sdu = std::hypot(cam.center_lat - (-22.9105), cam.center_lon - (-43.1631));
+    if (kind == geo::SceneKind::GIG || (cam.span_lat < 0.14 && d_gig < d_sdu && d_gig < 0.08)) {
         ring_lat = -22.8099; ring_lon = -43.2506;
         rings_nm[0] = 2.0; rings_nm[1] = 5.0; rings_nm[2] = 0.0;
-    } else if (kind == geo::SceneKind::SDU) {
+    } else if (kind == geo::SceneKind::SDU || (cam.span_lat < 0.14 && d_sdu < 0.08)) {
         ring_lat = -22.9105; ring_lon = -43.1631;
         rings_nm[0] = 2.0; rings_nm[1] = 5.0; rings_nm[2] = 0.0;
-    } else if (kind == geo::SceneKind::TMA) {
+    } else if (cam.span_lat >= 0.65) {
         rings_nm[0] = 10.0; rings_nm[1] = 20.0; rings_nm[2] = 35.0;
     }
     for (int ri = 0; ri < 3 && rings_nm[ri] > 0.0; ri++) {
         double r_nm = rings_nm[ri];
-        int steps = 260;
+        double r_cells = (r_nm / 60.0) / std::max(0.01, cam.span_lat) * rows * 1.5;
+        int steps = std::clamp(static_cast<int>(std::lround(kPi * r_cells)), 140, 1200);
         for (int s = 0; s < steps; s++) {
+            if ((s % 2) != 0) continue;
             double ang = (2.0 * kPi * s) / steps;
             auto pt = geo::dead_reckon(ring_lat, ring_lon, r_nm * 3600.0, ang * 180.0 / kPi, 1.0);
             auto gp = geo::latlon_to_grid(pt.lat, pt.lon, cam, cols, rows);
             int cc = static_cast<int>(std::floor(gp.col));
             int rr = static_cast<int>(std::floor(gp.row));
-            if ((s % 2) == 0) {
-                plot_static(cc, rr, '.', 0.18f, 0.32f, 0.42f, 0.03f, 0.08f, 0.12f, false);
-            }
+            plot_static(cc, rr, '.', 0.18f, 0.32f, 0.42f, 0.03f, 0.08f, 0.12f, false);
         }
     }
 
-    // 3. Extended runway final approach centerlines (before coastlines/runways so runways win)
-    double ext_nm = (kind == geo::SceneKind::GIG || kind == geo::SceneKind::SDU) ? 6.0 :
-                    (kind == geo::SceneKind::TMA ? 8.0 : 4.2);
+    // 3. Zoom-adaptive extended runway final approach centerlines
+    double ext_nm = (cam.span_lat < 0.15) ? 6.0 : ((cam.span_lat >= 0.65) ? 8.0 : 4.2);
+    int ext_segs = std::clamp(static_cast<int>(std::lround((ext_nm / 60.0) / std::max(0.01, cam.span_lat) * rows * 1.4)), 24, 240);
     for (const auto &rw : rio_map::RUNWAYS) {
-        if (!rw.primary && kind == geo::SceneKind::TMA) continue;
+        if (!rw.primary && cam.span_lat >= 0.65) continue;
         double brg12 = geo::bearing_deg(rw.lat1, rw.lon1, rw.lat2, rw.lon2);
         double brg21 = std::fmod(brg12 + 180.0, 360.0);
         auto draw_ext = [&](double lat, double lon, double brg) {
-            int segs = 44;
-            for (int k = 1; k <= segs; k++) {
-                double d_nm = ext_nm * (static_cast<double>(k) / segs);
+            for (int k = 1; k <= ext_segs; k++) {
+                double d_nm = ext_nm * (static_cast<double>(k) / ext_segs);
                 auto p = geo::dead_reckon(lat, lon, d_nm * 3600.0, brg, 1.0);
                 auto gp = geo::latlon_to_grid(p.lat, p.lon, cam, cols, rows);
                 int cc = static_cast<int>(std::floor(gp.col));
@@ -783,10 +908,69 @@ void RioScene::rebuild_static() {
         }
     }
 
+    // 3b. Progressive major roads LOD (only when zoomed inside TMA)
+    if (cam.span_lat < 0.30) {
+        Rgb road0_col = lerp_rgb({0.25f, 0.24f, 0.22f}, {0.56f, 0.42f, 0.22f}, pal.urban_lights);
+        Rgb road1_col = lerp_rgb({0.19f, 0.20f, 0.21f}, {0.40f, 0.31f, 0.19f}, pal.urban_lights);
+        bool show_tier1 = (cam.span_lat < 0.14);
+
+        auto draw_road_seg = [&](geo::GridPt a, geo::GridPt b, Rgb col, float emit_k, bool gentle) {
+            float dx = b.col - a.col, dy = b.row - a.row;
+            if (!std::isfinite(dx) || !std::isfinite(dy)) return;
+            float span = std::max(std::fabs(dx), std::fabs(dy));
+            if (span > 4000.0f) return;
+            if ((a.col < -4 && b.col < -4) || (a.col > cols + 4 && b.col > cols + 4) ||
+                (a.row < -4 && b.row < -4) || (a.row > rows + 4 && b.row > rows + 4)) {
+                return;
+            }
+            int ns = std::max(static_cast<int>(std::ceil(span)), 1);
+            char g = stroke_glyph(dx, dy);
+            for (int k = 0; k <= ns; k++) {
+                float t = static_cast<float>(k) / static_cast<float>(ns);
+                int cc = static_cast<int>(std::floor(a.col + dx * t));
+                int rr = static_cast<int>(std::floor(a.row + dy * t));
+                if (cc < 0 || rr < 0 || cc >= cols || rr >= rows) continue;
+                size_t idx = static_cast<size_t>(rr) * static_cast<size_t>(cols) + static_cast<size_t>(cc);
+                char cur = cache_.glyph[idx];
+                bool replaceable = (cur == 0) || (gentle && (cur == '.' || cur == ',' || cur == ':' || cur == ';'));
+                if (!replaceable) continue;
+                cache_.glyph[idx] = g;
+                cache_.fg_r[idx] = col.r;
+                cache_.fg_g[idx] = col.g;
+                cache_.fg_b[idx] = col.b;
+                if (emit_k > 0.0f) {
+                    cache_.emit_r[idx] = std::max(cache_.emit_r[idx], col.r * emit_k);
+                    cache_.emit_g[idx] = std::max(cache_.emit_g[idx], col.g * emit_k);
+                    cache_.emit_b[idx] = std::max(cache_.emit_b[idx], col.b * emit_k);
+                }
+            }
+        };
+
+        for (int pass = 1; pass >= 0; pass--) {
+            if (pass == 1 && !show_tier1) continue;
+            Rgb col = (pass == 0) ? road0_col : road1_col;
+            float emit_k = (pass == 0) ? (0.14f * pal.urban_lights) : 0.0f;
+            bool gentle = (pass == 0);
+            for (int ri = 0; ri < rio_map::ROAD_COUNT; ri++) {
+                const auto &sp = rio_map::ROAD_SPANS[ri];
+                if (static_cast<int>(sp.tier) != pass || sp.count < 2) continue;
+                if (!bbox_intersects(sp.min_lat, sp.max_lat, sp.min_lon, sp.max_lon, vp_s, vp_n, vp_w, vp_e)) continue;
+                for (uint32_t k = 0; k + 1 < sp.count; k++) {
+                    auto p1 = rio_map::ROAD_PTS[sp.offset + k];
+                    auto p2 = rio_map::ROAD_PTS[sp.offset + k + 1];
+                    draw_road_seg(geo::latlon_to_grid(p1.lat, p1.lon, cam, cols, rows),
+                                  geo::latlon_to_grid(p2.lat, p2.lon, cam, cols, rows),
+                                  col, emit_k, gentle);
+                }
+            }
+        }
+    }
+
     // 4. Lagoons shoreline
     for (int li = 0; li < rio_map::LAGOON_COUNT; li++) {
         const auto &sp = rio_map::LAGOON_SPANS[li];
         if (sp.count < 2) continue;
+        if (!bbox_intersects(sp.min_lat, sp.max_lat, sp.min_lon, sp.max_lon, vp_s, vp_n, vp_w, vp_e)) continue;
         for (uint32_t k = 0; k < sp.count; k++) {
             uint32_t k2 = (k + 1) % sp.count;
             if (!sp.closed && k + 1 == sp.count) break;
@@ -799,9 +983,17 @@ void RioScene::rebuild_static() {
         }
     }
 
-    // 5. Coastlines & islands (luminous strokes with soft halo)
+    // 5. Coastlines & islands (zoom-adaptive sub-cell islet culling)
     for (const auto &sp : rio_map::COAST_SPANS) {
         if (sp.count < 2) continue;
+        if (!bbox_intersects(sp.min_lat, sp.max_lat, sp.min_lon, sp.max_lon, vp_s, vp_n, vp_w, vp_e)) continue;
+        if (sp.closed) {
+            auto g_nw = geo::latlon_to_grid(sp.max_lat, sp.min_lon, cam, cols, rows);
+            auto g_se = geo::latlon_to_grid(sp.min_lat, sp.max_lon, cam, cols, rows);
+            if (std::fabs(g_se.col - g_nw.col) < 0.55f && std::fabs(g_se.row - g_nw.row) < 0.55f) {
+                continue;
+            }
+        }
         for (uint32_t k = 0; k < sp.count; k++) {
             uint32_t k2 = (k + 1) % sp.count;
             if (!sp.closed && k + 1 == sp.count) break;
@@ -811,6 +1003,95 @@ void RioScene::rebuild_static() {
                           geo::latlon_to_grid(p2.lat, p2.lon, cam, cols, rows),
                           0, pal.coast_fg.r, pal.coast_fg.g, pal.coast_fg.b,
                           pal.coast_halo.r, pal.coast_halo.g, pal.coast_halo.b);
+        }
+    }
+
+    // 5b. Airport ground LOD (aprons, taxiways, terminals) when zoomed near airports
+    std::vector<double> poly_xs;
+    if (cam.span_lat < 0.15) {
+        for (int ai = 0; ai < rio_map::APRON_COUNT; ai++) {
+            const auto &sp = rio_map::APRON_SPANS[ai];
+            if (sp.count < 3) continue;
+            if (!bbox_intersects(sp.min_lat, sp.max_lat, sp.min_lon, sp.max_lon, vp_s, vp_n, vp_w, vp_e)) continue;
+            int r0 = std::max(0, static_cast<int>(std::floor(geo::latlon_to_grid(sp.max_lat, sp.min_lon, cam, cols, rows).row)));
+            int r1 = std::min(rows - 1, static_cast<int>(std::ceil(geo::latlon_to_grid(sp.min_lat, sp.max_lon, cam, cols, rows).row)));
+            for (int r = r0; r <= r1; r++) {
+                double row_lat = geo::grid_to_latlon(0.5, r + 0.5, cam, cols, rows).lat;
+                scanline_one_poly(row_lat, rio_map::APRON_PTS, sp.offset, sp.count, poly_xs);
+                for (size_t xi = 0; xi + 1 < poly_xs.size(); xi += 2) {
+                    int c0 = std::max(0, static_cast<int>(std::floor(geo::latlon_to_grid(row_lat, poly_xs[xi], cam, cols, rows).col)));
+                    int c1 = std::min(cols - 1, static_cast<int>(std::ceil(geo::latlon_to_grid(row_lat, poly_xs[xi + 1], cam, cols, rows).col)));
+                    for (int c = c0; c <= c1; c++) {
+                        double col_lon = geo::grid_to_latlon(c + 0.5, r + 0.5, cam, cols, rows).lon;
+                        if (col_lon < poly_xs[xi] || col_lon > poly_xs[xi + 1]) continue;
+                        size_t idx = static_cast<size_t>(r) * static_cast<size_t>(cols) + static_cast<size_t>(c);
+                        cache_.bg_r[idx] = std::min(1.0f, cache_.bg_r[idx] + 0.032f);
+                        cache_.bg_g[idx] = std::min(1.0f, cache_.bg_g[idx] + 0.028f);
+                        cache_.bg_b[idx] = std::min(1.0f, cache_.bg_b[idx] + 0.024f);
+                    }
+                }
+            }
+            for (uint32_t k = 0; k < sp.count; k++) {
+                uint32_t k2 = (k + 1) % sp.count;
+                auto p1 = rio_map::APRON_PTS[sp.offset + k];
+                auto p2 = rio_map::APRON_PTS[sp.offset + k2];
+                stroke_static(geo::latlon_to_grid(p1.lat, p1.lon, cam, cols, rows),
+                              geo::latlon_to_grid(p2.lat, p2.lon, cam, cols, rows),
+                              '.', 0.38f, 0.34f, 0.28f, 0.05f, 0.04f, 0.02f, false);
+            }
+        }
+    }
+
+    if (cam.span_lat < 0.16) {
+        for (int ti = 0; ti < rio_map::TAXIWAY_COUNT; ti++) {
+            const auto &sp = rio_map::TAXIWAY_SPANS[ti];
+            if (sp.count < 2) continue;
+            if (!bbox_intersects(sp.min_lat, sp.max_lat, sp.min_lon, sp.max_lon, vp_s, vp_n, vp_w, vp_e)) continue;
+            for (uint32_t k = 0; k < sp.count; k++) {
+                uint32_t k2 = (k + 1) % sp.count;
+                if (!sp.closed && k + 1 == sp.count) break;
+                auto p1 = rio_map::TAXIWAY_PTS[sp.offset + k];
+                auto p2 = rio_map::TAXIWAY_PTS[sp.offset + k2];
+                stroke_static(geo::latlon_to_grid(p1.lat, p1.lon, cam, cols, rows),
+                              geo::latlon_to_grid(p2.lat, p2.lon, cam, cols, rows),
+                              0, 0.54f, 0.46f, 0.30f, 0.12f, 0.09f, 0.04f, true);
+            }
+        }
+    }
+
+    if (cam.span_lat < 0.14) {
+        for (int ti = 0; ti < rio_map::TERMINAL_COUNT; ti++) {
+            const auto &sp = rio_map::TERMINAL_SPANS[ti];
+            if (sp.count < 3) continue;
+            if (!bbox_intersects(sp.min_lat, sp.max_lat, sp.min_lon, sp.max_lon, vp_s, vp_n, vp_w, vp_e)) continue;
+            int r0 = std::max(0, static_cast<int>(std::floor(geo::latlon_to_grid(sp.max_lat, sp.min_lon, cam, cols, rows).row)));
+            int r1 = std::min(rows - 1, static_cast<int>(std::ceil(geo::latlon_to_grid(sp.min_lat, sp.max_lon, cam, cols, rows).row)));
+            for (int r = r0; r <= r1; r++) {
+                double row_lat = geo::grid_to_latlon(0.5, r + 0.5, cam, cols, rows).lat;
+                scanline_one_poly(row_lat, rio_map::TERMINAL_PTS, sp.offset, sp.count, poly_xs);
+                for (size_t xi = 0; xi + 1 < poly_xs.size(); xi += 2) {
+                    int c0 = std::max(0, static_cast<int>(std::floor(geo::latlon_to_grid(row_lat, poly_xs[xi], cam, cols, rows).col)));
+                    int c1 = std::min(cols - 1, static_cast<int>(std::ceil(geo::latlon_to_grid(row_lat, poly_xs[xi + 1], cam, cols, rows).col)));
+                    for (int c = c0; c <= c1; c++) {
+                        double col_lon = geo::grid_to_latlon(c + 0.5, r + 0.5, cam, cols, rows).lon;
+                        if (col_lon < poly_xs[xi] || col_lon > poly_xs[xi + 1]) continue;
+                        size_t idx = static_cast<size_t>(r) * static_cast<size_t>(cols) + static_cast<size_t>(c);
+                        cache_.bg_r[idx] = std::min(1.0f, cache_.bg_r[idx] + 0.055f);
+                        cache_.bg_g[idx] = std::min(1.0f, cache_.bg_g[idx] + 0.062f);
+                        cache_.bg_b[idx] = std::min(1.0f, cache_.bg_b[idx] + 0.070f);
+                        plot_static(c, r, '#', 0.52f, 0.62f, 0.70f, 0.16f, 0.22f, 0.28f, true);
+                        occupied[idx] = 1;
+                    }
+                }
+            }
+            for (uint32_t k = 0; k < sp.count; k++) {
+                uint32_t k2 = (k + 1) % sp.count;
+                auto p1 = rio_map::TERMINAL_PTS[sp.offset + k];
+                auto p2 = rio_map::TERMINAL_PTS[sp.offset + k2];
+                stroke_static(geo::latlon_to_grid(p1.lat, p1.lon, cam, cols, rows),
+                              geo::latlon_to_grid(p2.lat, p2.lon, cam, cols, rows),
+                              0, 0.78f, 0.86f, 0.92f, 0.26f, 0.34f, 0.42f, true);
+            }
         }
     }
 
@@ -836,7 +1117,7 @@ void RioScene::rebuild_static() {
         }
     }
 
-    // 7. Airport Runways + threshold beacons
+    // 7. Airport Runways (single stroke or multi-cell paved width at high zoom) + threshold beacons
     for (const auto &rw : rio_map::RUNWAYS) {
         auto g1 = geo::latlon_to_grid(rw.lat1, rw.lon1, cam, cols, rows);
         auto g2 = geo::latlon_to_grid(rw.lat2, rw.lon2, cam, cols, rows);
@@ -845,9 +1126,42 @@ void RioScene::rebuild_static() {
         float span = std::max(std::fabs(dx), std::fabs(dy));
         char rch = (std::fabs(dy) < 0.42f * std::fabs(dx)) ? '=' :
                    (std::fabs(dx) < 0.65f * std::fabs(dy) ? '|' : ((dx * dy < 0.0f) ? '/' : '\\'));
+        double width_m = rw.primary ? 45.0 : 30.0;
+        double width_cells = width_m / std::max(1.0f, cell_m_y);
+
         if (rw.primary) {
-            stroke_static(g1, g2, rch, pal.runway_fg.r, pal.runway_fg.g, pal.runway_fg.b,
-                          pal.runway_fg.r * 0.90f, pal.runway_fg.g * 0.75f, pal.runway_fg.b * 0.50f);
+            if (cam.span_lat < 0.07 && width_cells >= 1.2) {
+                double mid_lat = 0.5 * (rw.lat1 + rw.lat2);
+                double clat_rw = std::cos(mid_lat * kPi / 180.0);
+                double de = (rw.lon2 - rw.lon1) * 111195.0 * clat_rw;
+                double dn = (rw.lat2 - rw.lat1) * 111195.0;
+                double l_m = std::max(1.0, std::hypot(de, dn));
+                double half_w = 0.5 * width_m;
+                double dlat_o = (half_w * (de / l_m)) / 111195.0;
+                double dlon_o = (half_w * (-dn / l_m)) / (111195.0 * clat_rw);
+                auto g1p = geo::latlon_to_grid(rw.lat1 + dlat_o, rw.lon1 + dlon_o, cam, cols, rows);
+                auto g2p = geo::latlon_to_grid(rw.lat2 + dlat_o, rw.lon2 + dlon_o, cam, cols, rows);
+                auto g1m = geo::latlon_to_grid(rw.lat1 - dlat_o, rw.lon1 - dlon_o, cam, cols, rows);
+                auto g2m = geo::latlon_to_grid(rw.lat2 - dlat_o, rw.lon2 - dlon_o, cam, cols, rows);
+                stroke_static(g1p, g2p, 0, pal.runway_fg.r * 0.85f, pal.runway_fg.g * 0.85f, pal.runway_fg.b * 0.85f,
+                              pal.runway_fg.r * 0.55f, pal.runway_fg.g * 0.45f, pal.runway_fg.b * 0.30f, true);
+                stroke_static(g1m, g2m, 0, pal.runway_fg.r * 0.85f, pal.runway_fg.g * 0.85f, pal.runway_fg.b * 0.85f,
+                              pal.runway_fg.r * 0.55f, pal.runway_fg.g * 0.45f, pal.runway_fg.b * 0.30f, true);
+                int nsteps_c = std::max(static_cast<int>(std::ceil(span)), 1);
+                char cl_ch = (std::fabs(dy) < 0.42f * std::fabs(dx)) ? '-' :
+                             (std::fabs(dx) < 0.65f * std::fabs(dy) ? '|' : ((dx * dy < 0.0f) ? '/' : '\\'));
+                for (int k = 0; k <= nsteps_c; k++) {
+                    if ((k % 2) != 0) continue;
+                    float t = static_cast<float>(k) / static_cast<float>(nsteps_c);
+                    int cc = static_cast<int>(std::floor(g1.col + dx * t));
+                    int rr = static_cast<int>(std::floor(g1.row + dy * t));
+                    plot_static(cc, rr, cl_ch, pal.runway_fg.r, pal.runway_fg.g, pal.runway_fg.b,
+                                pal.runway_fg.r * 0.70f, pal.runway_fg.g * 0.60f, pal.runway_fg.b * 0.40f, true);
+                }
+            } else {
+                stroke_static(g1, g2, rch, pal.runway_fg.r, pal.runway_fg.g, pal.runway_fg.b,
+                              pal.runway_fg.r * 0.90f, pal.runway_fg.g * 0.75f, pal.runway_fg.b * 0.50f, true);
+            }
             // Warm airport glow pool on backdrop around runways
             int mid_c = static_cast<int>(std::round(0.5f * (g1.col + g2.col)));
             int mid_r = static_cast<int>(std::round(0.5f * (g1.row + g2.row)));
@@ -894,11 +1208,11 @@ void RioScene::rebuild_static() {
             mark_beacon(g1);
             mark_beacon(g2);
         } else {
-            stroke_static(g1, g2, rch, 0.72f, 0.78f, 0.64f, 0.35f, 0.40f, 0.25f);
+            stroke_static(g1, g2, rch, 0.72f, 0.78f, 0.64f, 0.35f, 0.40f, 0.25f, true);
         }
     }
 
-    // 8. Airport labels only (GIG/SBGL, SDU/SBRJ, SBJR + runway designators)
+    // 8. Airport labels only (GIG/SBGL, SDU/SBRJ, SBJR + zoom-adaptive runway designators)
     if (show_labels) {
         int zoom_rank = (cam.span_lat > 0.60) ? 0 : ((cam.span_lat > 0.14) ? 1 : 2);
         for (const auto &lm : rio_map::LANDMARKS) {
@@ -924,31 +1238,34 @@ void RioScene::rebuild_static() {
                 place_label(cc, rr - 2, lm.label, 0.74f, 0.78f, 0.66f, 0.28f, 0.32f, 0.18f, occupied);
             }
         }
-        // In airport zoom modes, draw runway numbers near thresholds
-        if (kind == geo::SceneKind::GIG || kind == geo::SceneKind::SDU) {
-            const char *target = (kind == geo::SceneKind::GIG) ? "GIG" : "SDU";
+        // In any zoomed view (< 0.16 deg span_lat), draw runway numbers near visible thresholds
+        if (cam.span_lat < 0.16) {
             for (const auto &rw : rio_map::RUNWAYS) {
-                if (std::strcmp(rw.airport, target) != 0) continue;
-                if (kind == geo::SceneKind::SDU && std::strcmp(rw.name, "02R/20L") != 0) continue;
+                if (std::strcmp(rw.airport, "SDU") == 0 &&
+                    std::strcmp(rw.name, "02R/20L") != 0 &&
+                    cam.span_lat >= 0.04) {
+                    continue;
+                }
                 char n1[8] = {}, n2[8] = {};
                 const char *slash = std::strchr(rw.name, '/');
-                if (slash) {
-                    size_t l1 = std::min<size_t>(slash - rw.name, 7);
-                    std::memcpy(n1, rw.name, l1);
-                    std::snprintf(n2, sizeof(n2), "%s", slash + 1);
-                    auto g1 = geo::latlon_to_grid(rw.lat1, rw.lon1, cam, cols, rows);
-                    auto g2 = geo::latlon_to_grid(rw.lat2, rw.lon2, cam, cols, rows);
-                    if (kind == geo::SceneKind::SDU) {
-                        place_label(static_cast<int>(std::round(g1.col)), static_cast<int>(std::round(g1.row)) + 2,
-                                    n1, 0.90f, 0.88f, 0.70f, 0.40f, 0.35f, 0.20f, occupied);
-                        place_label(static_cast<int>(std::round(g2.col)), static_cast<int>(std::round(g2.row)) - 2,
-                                    n2, 0.90f, 0.88f, 0.70f, 0.40f, 0.35f, 0.20f, occupied);
-                    } else {
-                        place_label(static_cast<int>(std::round(g1.col)) - 3, static_cast<int>(std::round(g1.row)),
-                                    n1, 0.90f, 0.88f, 0.70f, 0.40f, 0.35f, 0.20f, occupied);
-                        place_label(static_cast<int>(std::round(g2.col)) + 3, static_cast<int>(std::round(g2.row)),
-                                    n2, 0.90f, 0.88f, 0.70f, 0.40f, 0.35f, 0.20f, occupied);
-                    }
+                if (!slash) continue;
+                size_t l1 = std::min<size_t>(slash - rw.name, 7);
+                std::memcpy(n1, rw.name, l1);
+                std::snprintf(n2, sizeof(n2), "%s", slash + 1);
+                auto g1 = geo::latlon_to_grid(rw.lat1, rw.lon1, cam, cols, rows);
+                auto g2 = geo::latlon_to_grid(rw.lat2, rw.lon2, cam, cols, rows);
+                float dx = std::fabs(g2.col - g1.col);
+                float dy = std::fabs(g2.row - g1.row);
+                if (dy > 1.5f * dx) {
+                    place_label(static_cast<int>(std::round(g1.col)), static_cast<int>(std::round(g1.row)) + 2,
+                                n1, 0.90f, 0.88f, 0.70f, 0.40f, 0.35f, 0.20f, occupied);
+                    place_label(static_cast<int>(std::round(g2.col)), static_cast<int>(std::round(g2.row)) - 2,
+                                n2, 0.90f, 0.88f, 0.70f, 0.40f, 0.35f, 0.20f, occupied);
+                } else {
+                    place_label(static_cast<int>(std::round(g1.col)) - 3, static_cast<int>(std::round(g1.row)),
+                                n1, 0.90f, 0.88f, 0.70f, 0.40f, 0.35f, 0.20f, occupied);
+                    place_label(static_cast<int>(std::round(g2.col)) + 3, static_cast<int>(std::round(g2.row)),
+                                n2, 0.90f, 0.88f, 0.70f, 0.40f, 0.35f, 0.20f, occupied);
                 }
             }
         }
@@ -1045,11 +1362,13 @@ void RioScene::render() {
                         fg = cache_.wave_rgb[1] * amp;
                         fb = cache_.wave_rgb[2] * amp;
                     }
-                } else if (t == CELL_URBAN && cache_.urban_lights > 0.02f) {
+                } else if (t >= CELL_LAND && cache_.urban[i] > 0.25f && cache_.urban_lights > 0.02f) {
                     float h = hash01(c * 3 + 7, r * 5 + 11);
-                    if (h < 0.025f) {
-                        float tw = (0.5f + 0.5f * std::sin(time * 1.4f + h * 400.0f)) * cache_.urban_lights;
-                        if (tw > 0.30f) {
+                    float prob = 0.032f * cache_.urban[i];
+                    if (h < prob) {
+                        float tw = (0.5f + 0.5f * std::sin(time * 1.4f + h * 400.0f)) *
+                                   cache_.urban_lights * std::clamp(cache_.urban[i] * 1.15f, 0.25f, 1.0f);
+                        if (tw > 0.24f) {
                             ch = (h < 0.008f) ? '+' : '.';
                             fr = 0.90f * tw;
                             fg = 0.65f * tw;
